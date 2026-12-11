@@ -1,0 +1,36 @@
+# Template. Copy this file to wrangler.toml (which stays on your PC only, see .gitignore) and fill in your values.
+# Cloudflare Worker config for the family app.
+# Secrets (BOT_TOKEN, ENC_KEY, WEBHOOK_SECRET) are NOT here: set them with
+#   npx wrangler secret put BOT_TOKEN   (see SETUP.md)
+name = "family-app"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+# Only the main workers.dev address; no public preview URLs.
+workers_dev = true
+preview_urls = false
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+# Static files are served for everything except /api/* and /telegram/*
+run_worker_first = ["/api/*", "/telegram/*"]
+
+[vars]
+# Comma-separated Telegram user IDs that may use the app (you two only).
+ALLOWED_USER_IDS = "REPLACE_WITH_YOUR_ID,REPLACE_WITH_HER_ID"
+# Your app address after the first deploy (used by the owl's reminder messages).
+APP_URL = "https://family-app.REPLACE.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "family-app-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "PHOTOS"
+bucket_name = "family-app-photos"
+
+# The eagle-owl checks for due reminders every 5 minutes (free on Workers).
+[triggers]
+crons = ["*/5 * * * *"]

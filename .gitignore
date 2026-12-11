@@ -1,0 +1,15 @@
+# Dependencies and local wrangler state
+node_modules/
+.wrangler/
+
+# Secrets: never commit
+.env
+.dev.vars
+Cloudflare.txt
+wrangler.toml
+
+# Backups contain your real data and photos
+backups/
+
+# Logs
+*.log

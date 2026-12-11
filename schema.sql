@@ -1,0 +1,2 @@
+-- This file moved: the database schema now lives in the migrations/ folder.
+-- Run `npm run db:init:remote` (it applies every migration in order, and is safe to re-run).

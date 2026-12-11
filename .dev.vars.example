@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local testing only. Never commit .dev.vars.
+BOT_TOKEN=123456:local-test-token
+ENC_KEY=REPLACE_WITH_BASE64_32_BYTES
+WEBHOOK_SECRET=local-webhook-secret
+ALLOWED_USER_IDS=111,222

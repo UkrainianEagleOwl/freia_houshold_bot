@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Наш дім</title>
+  <link rel="icon" href="/mascots/freia.svg">
+  <link rel="stylesheet" href="/styles.css?v=9">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <img class="top-mascot" id="topMascot" src="/mascots/freia.svg" alt="">
+    <div>
+      <h1 id="hello">Наш дім</h1>
+      <p class="sub" id="subtitle">…</p>
+    </div>
+    <button class="gear" id="propose" aria-label="Proposal">💌</button>
+    <button class="gear" id="gear" aria-label="Settings">⚙️</button>
+  </header>
+
+  <main id="view"></main>
+
+  <button class="fab" id="fab" aria-label="Add">＋</button>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="home" class="active"><img src="/mascots/freia.svg" alt=""><span data-i18n="tab_home">Дім</span></button>
+    <button data-tab="me"><span class="tab-emoji">🙋</span><span data-i18n="tab_me">Мої</span></button>
+    <button data-tab="partner"><span class="tab-emoji">💞</span><span id="tabPartner" data-i18n="tab_partner">Половинка</span></button>
+    <button data-tab="shop"><img src="/mascots/panda.svg" alt=""><span data-i18n="tab_shop">Покупки</span></button>
+    <button data-tab="cal"><img src="/mascots/owl.svg" alt=""><span data-i18n="tab_cal">Календар</span></button>
+  </nav>
+
+  <dialog id="sheet" class="sheet"><div id="sheetBody"></div></dialog>
+  <div id="toast" class="toast" role="status"></div>
+
+  <script type="module" src="/app.js?v=9"></script>
+</body>
+</html>
