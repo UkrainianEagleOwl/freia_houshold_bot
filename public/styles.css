@@ -126,6 +126,8 @@ textarea { min-height: 70px; resize: vertical; }
 .quick-add .qty { flex: 0 0 76px; }
 .quick-add button { flex: 0 0 auto; width: 52px; border-radius: 14px; border: none; background: var(--accent); color: white; font-size: 22px; }
 .photo-full { width: 100%; border-radius: 18px; margin-top: 8px; }
+.paste-box { margin-top: 10px; padding: 18px 14px; border: 2px dashed var(--peach); border-radius: 14px; background: var(--card); text-align: center; outline: none; }
+.paste-box:empty::before { content: attr(data-ph); color: var(--muted); font-weight: 700; }
 
 .mascot-pick { display: flex; gap: 10px; }
 .mascot-pick button { flex: 1; background: var(--card); border: 2px solid var(--line); border-radius: 18px; padding: 8px; }
@@ -150,6 +152,9 @@ textarea { min-height: 70px; resize: vertical; }
 .who-box { display: block; margin-top: 14px; background: var(--honey-soft); border-color: transparent; }
 .who-box .note { margin: 4px 0 10px; }
 .who-box .btn { margin-top: 10px; }
+.freia-said { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 12px; border-radius: 16px; background: var(--bg); font-weight: 700; animation: freiaPop .4s ease-out; }
+.freia-said img { width: 40px; height: 40px; flex: none; }
+@keyframes freiaPop { from { transform: scale(.85); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 .rps-btn:disabled { opacity: .5; }
 .team { display: flex; flex-direction: column; gap: 8px; }
 .team-member { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 8px 12px; font-weight: 700; }
@@ -305,3 +310,32 @@ input[type=datetime-local], input[type=number] { width: 100%; padding: 12px 14px
 .proposal.answered { opacity: .8; }
 .answer-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .top .gear + .gear { margin-left: -4px; }
+
+/* Drag to reorder */
+.drag-handle { flex-shrink: 0; align-self: center; border: 0; background: none; color: var(--muted, #9a8478); font-size: 20px; padding: 6px 4px 6px 8px; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.card.dragging { opacity: .9; transition: none; box-shadow: 0 10px 24px rgba(0,0,0,.18); z-index: 2; position: relative; }
+
+/* Shopping: calmer page */
+.list-chips .more-dot { opacity: .6; }
+.qty-tag { font-weight: 500; opacity: .65; }
+.linked-task { display: block; margin: 0 0 8px 4px; }
+.emoji-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin-bottom: 8px; }
+.emoji-grid button { font-size: 1.35rem; padding: 6px 0; border-radius: 12px; border: 1.5px solid transparent; background: var(--card); }
+.emoji-grid button.on { border-color: var(--peach); background: var(--peach-soft); }
+.emoji-own { text-align: center; }
+
+/* Offline / sync status */
+.net-status { margin: 0 16px 8px; padding: 6px 12px; border-radius: 12px; background: var(--honey-soft); color: #6b5300; font-weight: 700; font-size: .8rem; text-align: center; }
+[data-theme="dark"] .net-status { background: #4a3d18; color: #ffe8a3; }
+
+/* Suggestions while typing a shopping item */
+.chips.suggest { margin: -4px 0 12px; }
+.chips.suggest:empty { display: none; }
+.chips.suggest .chip.own { background: var(--honey-soft); }
+.chips.suggest .forget { opacity: .5; padding-left: 2px; }
+
+/* "😋 Хочу" votes on cooking ideas */
+.vote-btn { flex: none; border: 1.5px solid var(--line, #eadfd6); background: var(--bg); border-radius: 999px; padding: 6px 12px; font-size: 1.1rem; filter: grayscale(.8); opacity: .75; }
+.vote-btn.on { filter: none; opacity: 1; background: var(--peach-soft); border-color: transparent; }
+.vote-btn small { font-weight: 700; font-size: .8rem; }
+.vote-who { color: var(--accent); font-weight: 700; }

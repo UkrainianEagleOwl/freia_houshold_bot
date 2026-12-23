@@ -84,6 +84,8 @@ copy .env.example .env
 notepad .env
 npm run set-webhook
 ```
+It should print **✅ Webhook set**. Then each of you sends `/start` to the bot: it answers with a greeting. If it stays silent, run `npm run webhook-info`: it shows Telegram's last error (a 403 means the WEBHOOK_SECRET in `.env` and in Cloudflare differ).
+
 `.env` stays on your PC only: it is in `.gitignore` and is never uploaded by `npm run deploy`. Use the same WEBHOOK_SECRET you gave `wrangler secret put`. The script also adds the "🏡 Дім" menu button, so nothing needs setting in BotFather.
 
 ## 7. Start using it

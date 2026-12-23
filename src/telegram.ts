@@ -1,4 +1,5 @@
-// Bot side: /start handler and short, neutral notifications in each person's language.
+// Bot side: /start handler and notifications in each person's language.
+// Notifications name the task (Дмитро asked for it, 2026-12-14); Telegram can read bot chats, so the app keeps the rest.
 import type { Env, User } from "./env";
 import { allowedIds, withShownName } from "./auth";
 import { json } from "./http";
@@ -16,26 +17,44 @@ async function botCall(env: Env, method: string, body: unknown): Promise<any> {
     console.log(`Telegram ${method} failed: network error`);
     return null;
   }
-  if (!res.ok) {
-    const info = await res.json().catch(() => null) as { description?: string } | null;
-    console.log(`Telegram ${method} failed: ${res.status} ${info?.description ?? ""}`);
-    return null;
-  }
-  return res.json().catch(() => null);
+  const data = await res.json().catch(() => null) as { ok?: boolean; description?: string } | null;
+  if (!res.ok) console.log(`Telegram ${method} failed: ${res.status} ${data?.description ?? ""}`);
+  return data;
 }
 
 function openAppButton(appUrl: string, lang: Lang) {
   return { inline_keyboard: [[{ text: bot(lang, "open"), web_app: { url: appUrl } }]] };
 }
 
-/** Sends a short notification. Details stay in the app, because Telegram can read bot chats. */
-export async function notify(env: Env, appUrl: string, to: User | null, key: BotKey, vars: Record<string, string> = {}): Promise<void> {
+/** The task a notification is about: its title goes in the text and the button opens it. */
+export type About = { id: number; title: string; due_date?: string | null; comment?: string };
+
+function dueText(lang: Lang, d: string): string {
+  const today = new Date().toISOString().slice(0, 10);
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const date = d === today ? bot(lang, "today") : d === tomorrow ? bot(lang, "tomorrow") : `${d.slice(8, 10)}.${d.slice(5, 7)}`;
+  return bot(lang, "due", { date });
+}
+
+/** Sends a notification. With `about`, it names the task and its button opens that task
+ *  (a query string, because Telegram puts its own launch data in the URL's #hash). */
+export async function notify(env: Env, appUrl: string, to: User | null, key: BotKey, vars: Record<string, string> = {}, about?: About): Promise<void> {
   if (!to || !env.BOT_TOKEN) return;
   // Telegram only lets a bot write to people who started a chat with it.
   if (!to.can_notify) { console.log(`notify ${key} skipped: partner has not pressed Start in the bot yet`); return; }
   const lang = asLang(to.lang);
-  const msg: Record<string, unknown> = { chat_id: to.tg_id, text: bot(lang, key, vars) };
-  if (appUrl.startsWith("https://")) msg.reply_markup = openAppButton(appUrl, lang);
+  const lines = [bot(lang, key, vars)];
+  if (about) {
+    lines.push("", `📌 ${about.title}`);
+    if (about.due_date) lines.push(dueText(lang, about.due_date));
+    if (about.comment) lines.push(`💬 «${about.comment.length > 300 ? about.comment.slice(0, 300) + "…" : about.comment}»`);
+  }
+  const msg: Record<string, unknown> = { chat_id: to.tg_id, text: lines.join("\n") };
+  if (appUrl.startsWith("https://")) {
+    msg.reply_markup = about
+      ? { inline_keyboard: [[{ text: bot(lang, "openTask"), web_app: { url: `${appUrl.replace(/\/?$/, "/")}?task=${about.id}` } }]] }
+      : openAppButton(appUrl, lang);
+  }
   await botCall(env, "sendMessage", msg);
 }
 
@@ -97,9 +116,20 @@ async function handleCallback(env: Env, appUrl: string, cq: any): Promise<void> 
   await botCall(env, "answerCallbackQuery", { callback_query_id: cq.id, text: ok ? "💌" : bot(lang, "alreadyAnswered") });
 }
 
+/** Sends a test message to this person; returns Telegram's error text if it fails. */
+export async function testNotify(env: Env, appUrl: string, me: User): Promise<string | null> {
+  const lang = asLang(me.lang);
+  const msg: Record<string, unknown> = { chat_id: me.tg_id, text: bot(lang, "test") };
+  if (appUrl.startsWith("https://")) msg.reply_markup = openAppButton(appUrl, lang);
+  const res = await botCall(env, "sendMessage", msg);
+  if (res?.ok) return null;
+  return res?.description ?? "network error";
+}
+
 export async function handleWebhook(req: Request, env: Env, appUrl: string): Promise<Response> {
   // Only Telegram knows this secret (set via setWebhook secret_token).
   if (!env.WEBHOOK_SECRET || req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
+    console.log("webhook 403: secret header does not match WEBHOOK_SECRET (re-run npm run set-webhook with the same value)");
     return new Response("Forbidden", { status: 403 });
   }
   let update: any;
@@ -114,7 +144,8 @@ export async function handleWebhook(req: Request, env: Env, appUrl: string): Pro
   }
   const msg = update?.message;
   const from = msg?.from;
-  if (!msg || !from || msg.chat?.type !== "private") return json({ ok: true });
+  if (!msg || !from || msg.chat?.type !== "private") { console.log("webhook: update without a private message, ignored"); return json({ ok: true }); }
+  console.log(`webhook: message from ${allowedIds(env).includes(Number(from.id)) ? "one of us" : "a stranger"}`);
 
   const existing = await env.DB.prepare("SELECT lang FROM users WHERE tg_id = ?").bind(Number(from.id)).first<{ lang: string }>();
   const lang = asLang(existing?.lang);

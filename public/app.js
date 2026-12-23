@@ -1,10 +1,12 @@
 // Our Home: Telegram Mini App front end. No frameworks, no trackers.
 // All user text is inserted with textContent (never innerHTML) to stay safe.
-import { t, tList, setLang, getLang, LANGS, LOCALE } from "./i18n.js?v=9";
+import * as offline from "./offline.js?v=17";
+import { t, tList, setLang, getLang, LANGS, LOCALE } from "./i18n.js?v=17";
+import { PRODUCTS } from "./products.js?v=17";
 
 const tg = window.Telegram?.WebApp;
 const state = {
-  tab: "home", shopView: "lists", menuWeek: null, me: null, partner: null, emojis: [], todoistConnected: false, calendarConnected: false, areas: [], knownLabels: [], shopLists: [], shopList: null,
+  tab: "home", shopView: "lists", me: null, partner: null, emojis: [], todoistConnected: false, calendarConnected: false, areas: [], knownLabels: [], shopLists: [], shopList: null,
   weekStart: null,
   filter: { when: "all", area: null, label: null, sort: "smart" },
 };
@@ -41,23 +43,29 @@ const $ = (id) => document.getElementById(id);
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false));
 
 // ---------- API ----------
+// Goes through offline.js: lists and tasks still show without network, and ticks/edits wait and sync later.
+const authHeaders = () => ({ Authorization: "tma " + (tg?.initData || "") });
 async function api(method, path, body, rawType) {
-  const headers = { Authorization: "tma " + (tg?.initData || "") };
-  let payload;
-  if (rawType) { headers["Content-Type"] = rawType; payload = body; }
-  else if (body !== undefined) { headers["Content-Type"] = "application/json"; payload = JSON.stringify(body); }
-  const res = await fetch(path, { method, headers, body: payload });
-  if (!res.ok) {
-    let msg = "🙀";
-    try { msg = (await res.json()).error || msg; } catch {}
-    throw new Error(msg);
+  try {
+    return await offline.call(method, path, body, rawType, authHeaders(), state.me?.id);
+  } catch (e) {
+    if (e instanceof offline.OfflineError) throw new Error(t("offline_toast"));
+    throw e;
   }
-  const type = res.headers.get("Content-Type") || "";
-  return type.includes("application/json") ? res.json() : res.blob();
+}
+function showNetStatus({ offline: off, pending, syncing }) {
+  const el = $("netStatus");
+  if (!el) return;
+  const text = syncing ? t("net_syncing") : off ? (pending ? t("net_offline_pending", { n: pending }) : t("net_offline")) : pending ? t("net_pending", { n: pending }) : "";
+  el.textContent = text;
+  el.hidden = !text;
 }
 
+// An open sheet sits in the browser's top layer, so toasts and confetti must live inside it to be seen.
+const overlayHost = () => ($("sheet").open ? $("sheet") : document.body);
 function toast(text, ms = 2600) {
   const el = $("toast");
+  if (el.parentNode !== overlayHost()) overlayHost().append(el);
   el.textContent = text;
   el.classList.add("show");
   clearTimeout(toast._t);
@@ -70,7 +78,7 @@ function celebrate(x, y, emojis = ["🎉", "🐾", "💛"]) {
     const s = h("span", { class: "confetti" }, e);
     s.style.left = (x || innerWidth / 2) + (Math.random() * 60 - 30) + "px";
     s.style.top = (y || innerHeight / 2) + "px";
-    document.body.append(s);
+    overlayHost().append(s);
     setTimeout(() => s.remove(), 1000);
   }
 }
@@ -128,6 +136,15 @@ async function setStatus(task, status, e) {
 // ---------- tasks ----------
 const SCOPE = { home: () => "home", me: () => String(state.me.id), partner: () => String(state.partner.id) };
 
+// The coming weekend (this Saturday and Sunday; on Sunday it is today and yesterday).
+function weekendDates() {
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  const day = d.getDay();
+  const sat = new Date(d); sat.setDate(d.getDate() + (day === 0 ? -1 : 6 - day));
+  const sun = new Date(sat); sun.setDate(sat.getDate() + 1);
+  return [localDate(sat), localDate(sun)];
+}
+
 function applyFilters(tasks) {
   const f = state.filter, today = localDate();
   const weekEnd = localDate(new Date(Date.now() + 6 * 86400000));
@@ -136,6 +153,7 @@ function applyFilters(tasks) {
     if (f.label && !x.labels.includes(f.label)) return false;
     if (f.when === "today") return x.status !== "done" && x.due_date && x.due_date <= today;
     if (f.when === "week") return x.status !== "done" && x.due_date && x.due_date <= weekEnd;
+    if (f.when === "weekend") { const [sat, sun] = weekendDates(); return x.due_date >= sat && x.due_date <= sun; }
     if (f.when === "overdue") return x.status !== "done" && x.due_date && x.due_date < today;
     return true;
   });
@@ -161,6 +179,7 @@ function filterBar() {
   return h("div", { class: "chips filters" },
     chip(f.when === "today", t("f_today"), () => set({ when: f.when === "today" ? "all" : "today" })),
     chip(f.when === "week", t("f_week"), () => set({ when: f.when === "week" ? "all" : "week" })),
+    chip(f.when === "weekend", t("f_weekend"), () => set({ when: f.when === "weekend" ? "all" : "weekend" })),
     chip(n > 0, t("filter") + (n ? ` · ${n}` : ""), () => openFilterSheet()),
     area ? chip(true, `${area.emoji} ${area.name} ✕`, () => set({ area: null }), "c-" + area.color) : null,
     f.label ? chip(true, `#${f.label} ✕`, () => set({ label: null }), "label-on") : null,
@@ -190,7 +209,7 @@ function openFilterSheet() {
 async function renderTasks() {
   const [tasks, proposals] = await Promise.all([api("GET", "/api/tasks?scope=" + SCOPE[state.tab]()), state.tab === "home" ? api("GET", "/api/proposals").catch(() => []) : [], loadAreas()]);
   const view = $("view");
-  const banner = (proposals || []).filter((p) => p.to_id === state.me.id && !p.answer).slice(0, 3).map(proposalCard);
+  const banner = [state.tab === "home" ? notifyBanner() : null, ...(proposals || []).filter((p) => p.to_id === state.me.id && !p.answer).slice(0, 3).map(proposalCard)];
   if (!tasks.length) {
     const key = { home: "empty_home", me: "empty_me", partner: "empty_partner" }[state.tab];
     fill(view, banner, emptyState("freia", t(key, { name: state.partner.name })));
@@ -198,14 +217,51 @@ async function renderTasks() {
   }
   state.knownLabels = [...new Set(tasks.flatMap((x) => x.labels))].sort();
   const list = applyFilters(tasks);
-  if (!list.length) { fill(view, banner, filterBar(), emptyState("freia", t("nothing_filtered"))); return; }
+  if (!list.length) {
+    fill(view, banner, filterBar(), state.filter.when === "weekend"
+      ? [emptyState("freia", t("weekend_empty")), h("button", { type: "button", class: "btn", onclick: () => openTaskForm(null) }, t("weekend_add"))]
+      : emptyState("freia", t("nothing_filtered")));
+    return;
+  }
   const by = (st) => list.filter((x) => st.includes(x.status));
   const open = by(["todo", "doing"]), later = by(["later"]), done = by(["done"]);
+  // Drag to reorder: only in the normal order, inside a group of the same status and date.
+  const groupOf = (x) => `${x.status}|${x.due_date || "-"}`;
+  const sizes = new Map();
+  if (state.filter.sort === "smart") for (const x of list) if (x.status !== "done") sizes.set(groupOf(x), (sizes.get(groupOf(x)) || 0) + 1);
+  const cardFor = (x) => { const c = taskCard(x); c.dataset.id = x.id; c.dataset.group = groupOf(x); if ((sizes.get(groupOf(x)) || 0) > 1) addDragHandle(c); return c; };
   fill(view, banner, filterBar(),
-    open.length ? [h("div", { class: "section-title" }, t("sec_todo")), ...open.map(taskCard)] : null,
-    later.length ? [h("div", { class: "section-title" }, t("sec_later")), ...later.map(taskCard)] : null,
-    done.length ? [h("div", { class: "section-title" }, t("sec_done")), ...done.map(taskCard)] : null,
+    open.length ? [h("div", { class: "section-title" }, t("sec_todo")), ...open.map(cardFor)] : null,
+    later.length ? [h("div", { class: "section-title" }, t("sec_later")), ...later.map(cardFor)] : null,
+    done.length ? [h("div", { class: "section-title" }, t("sec_done")), ...done.map(cardFor)] : null,
   );
+}
+
+// Drag a card by its ⠿ handle (mouse or finger). The card follows the pointer and is dropped
+// into its new place among the tasks of the same date when released.
+function addDragHandle(card) {
+  const handle = h("button", { type: "button", class: "drag-handle", "aria-label": t("drag"), onclick: (e) => e.stopPropagation() }, "⠿");
+  handle.addEventListener("pointerdown", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const group = card.dataset.group, parent = card.parentNode, startY = e.clientY;
+    const groupIds = () => [...parent.children].filter((c) => c.dataset.group === group).map((c) => c.dataset.id).join();
+    const before = groupIds();
+    card.classList.add("dragging"); haptic();
+    try { handle.setPointerCapture(e.pointerId); } catch {}
+    const move = (ev) => { card.style.transform = `translateY(${ev.clientY - startY}px) scale(1.02)`; };
+    const up = (ev) => {
+      handle.removeEventListener("pointermove", move); handle.removeEventListener("pointerup", up); handle.removeEventListener("pointercancel", up);
+      card.classList.remove("dragging"); card.style.transform = "";
+      if (ev.type === "pointercancel") return;
+      const others = [...parent.children].filter((c) => c !== card && c.dataset.group === group);
+      const next = others.find((c) => { const r = c.getBoundingClientRect(); return ev.clientY < r.top + r.height / 2; });
+      if (next) next.before(card); else others[others.length - 1]?.after(card);
+      const now = groupIds();
+      if (now !== before) guard(async () => { await api("POST", "/api/tasks/reorder", { ids: now.split(",").map(Number) }); haptic(); });
+    };
+    handle.addEventListener("pointermove", move); handle.addEventListener("pointerup", up); handle.addEventListener("pointercancel", up);
+  });
+  card.append(handle);
 }
 
 function taskCard(task) {
@@ -259,18 +315,23 @@ function openTaskForm(task) {
   let assignee = task ? task.assignee_id : defaultAssignee;
   let priority = task?.priority ?? 4;
   let areaId = task ? task.area_id : (typeof state.filter.area === "number" ? state.filter.area : null);
-  let dueValue = task?.due_date || "";
+  let dueValue = task?.due_date || (state.filter.when === "weekend" ? weekendDates()[0] : "");
   const title = h("input", { type: "text", maxlength: "200", placeholder: t("what_ph"), value: task?.title || "", class: "big-input" });
 
   // When: quick chips + a date picker
   const today = localDate(), tomorrow = localDate(new Date(Date.now() + 86400000));
+  const [sat, sun] = weekendDates();
+  const quick = [["", t("no_date")], [today, t("today")], [tomorrow, t("tomorrow")]];
+  if (sat > tomorrow) quick.push([sat, t("saturday")]);
+  if (sun > tomorrow) quick.push([sun, t("sunday")]);
+  const isQuick = (v) => quick.some(([q]) => q === v);
   const due = h("input", { type: "date", value: dueValue, class: "date-inline" });
   const whenChips = h("div", { class: "chips" });
   const drawWhen = () => fill(whenChips,
-    [["", t("no_date")], [today, t("today")], [tomorrow, t("tomorrow")]].map(([v, label]) =>
+    quick.map(([v, label]) =>
       h("button", { type: "button", class: "chip " + (dueValue === v ? "on" : ""), onclick: () => { dueValue = v; due.value = v; drawWhen(); } }, label)),
-    h("button", { type: "button", class: "chip " + (dueValue && dueValue !== today && dueValue !== tomorrow ? "on" : ""), onclick: () => { due.showPicker?.(); due.focus(); } },
-      dueValue && dueValue !== today && dueValue !== tomorrow ? "📅 " + fmtDate(dueValue) : t("pick_date")),
+    h("button", { type: "button", class: "chip " + (dueValue && !isQuick(dueValue) ? "on" : ""), onclick: () => { due.showPicker?.(); due.focus(); } },
+      dueValue && !isQuick(dueValue) ? "📅 " + fmtDate(dueValue) : t("pick_date")),
     due);
   due.addEventListener("change", () => { dueValue = due.value; drawWhen(); });
   drawWhen();
@@ -355,7 +416,7 @@ function openTaskForm(task) {
 }
 
 // "Who does it?" box: rock-paper-scissors with your partner, or let Freia pick.
-function whoDoesBox(task, redraw) {
+function whoDoesBox(task, redraw, freiaSaid, onFreia) {
   const partnerMoved = task.rps_moved.includes(state.partner.id);
   const iMoved = task.rps_moved.includes(state.me.id);
   const status = iMoved ? t("rps_you_moved", { name: state.partner.name })
@@ -370,24 +431,32 @@ function whoDoesBox(task, redraw) {
     else { celebrate(e.clientX, e.clientY, ["😿", "🧹"]); toast(t("rps_lose", vars), 3500); }
     await redraw(); render();
   });
-  const freia = () => guard(async () => {
+  const freia = (e) => guard(async () => {
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = t("freia_thinking");
+    haptic("medium");
     const pick = [state.me, state.partner][randomIndex(2)];
-    await api("PATCH", `/api/tasks/${task.id}`, { assignee_id: pick.id });
-    celebrate(innerWidth / 2, innerHeight / 2, ["🐾", "🐈", "✨"]);
-    toast(t("freia_result", { name: pick.name }), 3500);
+    try {
+      await Promise.all([api("PATCH", `/api/tasks/${task.id}`, { assignee_id: pick.id }), new Promise((r) => setTimeout(r, 900))]);
+    } catch (err) { btn.disabled = false; btn.textContent = t("freia_decides"); throw err; }
+    onFreia(t("freia_result", { name: pick.name }));
     await redraw(); render();
+    const box = $("sheet").querySelector(".freia-said");
+    if (box) { const r = box.getBoundingClientRect(); celebrate(r.left + r.width / 2, r.top, ["🐾", "🐈", "✨"]); box.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
   });
   return h("div", { class: "card who-box" },
     h("div", { class: "title" }, t("who_does")),
     h("p", { class: "note" }, status),
     h("div", { class: "seg" }, ["rock", "scissors", "paper"].map((m) =>
       h("button", { type: "button", class: "rps-btn", disabled: iMoved, onclick: (e) => play(m, e) }, t(m)))),
+    freiaSaid ? h("div", { class: "freia-said" }, h("img", { src: MASCOT.freia, alt: "" }), freiaSaid) : null,
     h("button", { type: "button", class: "btn ghost", onclick: freia }, t("freia_decides")),
   );
 }
 
 async function openTask(task) {
   const body = h("div");
+  let freiaSaid = null;
   const draw = async () => {
     const [comments, fresh, items] = await Promise.all([
       api("GET", `/api/tasks/${task.id}/comments`),
@@ -438,9 +507,10 @@ async function openTask(task) {
     } }, input, h("button", { type: "submit", "aria-label": "➤" }, "➤"));
 
     const whoSlot = h("div");
-    const whoOpen = task.rps_moved.length > 0;
-    fill(whoSlot, whoOpen ? whoDoesBox(task, draw)
-      : h("button", { type: "button", class: "btn ghost", onclick: () => fill(whoSlot, whoDoesBox(task, draw)) }, t("who_does")));
+    const whoOpen = task.rps_moved.length > 0 || freiaSaid;
+    const who = () => whoDoesBox(task, draw, freiaSaid, (text) => { freiaSaid = text; });
+    fill(whoSlot, whoOpen ? who()
+      : h("button", { type: "button", class: "btn ghost", onclick: () => fill(whoSlot, who()) }, t("who_does")));
     fill(body,
       h("h2", {}, h("img", { src: MASCOT.freia, alt: "" }), task.title),
       h("div", { class: "meta" }, task.assignee_id ? t("for", { name: personName(task.assignee_id) }) : t("both"),
@@ -490,49 +560,97 @@ function pickShopList(id) { state.shopList = id; try { localStorage.setItem(SHOP
 
 function shopSwitch() {
   return h("div", { class: "seg shop-switch" },
-    [["lists", t("shop_lists")], ["menu", t("menu_week")]].map(([v, label]) =>
+    [["lists", t("shop_lists")], ["ideas", t("cook_ideas")]].map(([v, label]) =>
       h("button", { type: "button", class: state.shopView === v ? "on" : "", onclick: () => { state.shopView = v; haptic(); render(); } }, label)));
 }
 
 async function renderShopping() {
-  if (state.shopView === "menu") return renderMenu();
+  if (state.shopView === "ideas") return renderIdeas();
   await loadShopLists();
   const list = state.shopLists.find((l) => l.id === state.shopList);
   const items = list ? await api("GET", `/api/shopping?list=${list.id}`) : [];
   const view = $("view");
 
-  // List switcher: one chip per list, plus "+" for a new one.
+  // List switcher: tap a list to open it; tap the open list again (⋯) for its settings; "+" adds a list.
   const tabs = h("div", { class: "chips list-chips" },
-    state.shopLists.map((l) => h("button", { type: "button", class: "chip " + (l.id === state.shopList ? "on" : ""),
-      onclick: () => { pickShopList(l.id); haptic(); render(); } },
-      `${l.emoji} ${l.name}`, l.open_count ? h("small", { class: "count" }, " " + l.open_count) : null)),
+    state.shopLists.map((l) => {
+      const active = l.id === state.shopList;
+      return h("button", { type: "button", class: "chip " + (active ? "on" : ""),
+        onclick: () => { if (active) openShopListForm(l); else { pickShopList(l.id); haptic(); render(); } } },
+        `${l.emoji} ${l.name}`, l.open_count ? h("small", { class: "count" }, " " + l.open_count) : null, active ? h("span", { class: "more-dot" }, " ⋯") : null);
+    }),
     h("button", { type: "button", class: "chip add-chip", "aria-label": t("shop_list_new"), onclick: () => openShopListForm(null) }, "＋"));
   if (!list) { fill(view, shopSwitch(), tabs); return; }
 
-  // Linked task(s), or one tap to make a task from this list.
-  const taskRow = h("div", { class: "list-tools" },
-    list.tasks.length
-      ? list.tasks.map((tk) => h("button", { type: "button", class: "chip linked", onclick: () => openTask({ id: tk.id }) }, tk.title))
-      : h("button", { type: "button", class: "chip", onclick: () => openShopTaskForm(list) }, t("make_task")),
-    h("button", { type: "button", class: "chip", "aria-label": t("shop_list_edit"), onclick: () => openShopListForm(list) }, "✏️"));
-
-  const name = h("input", { type: "text", maxlength: "120", placeholder: t("shop_ph") });
-  const qty = h("input", { type: "text", maxlength: "40", placeholder: t("qty"), class: "qty" });
+  // One field to add; amount, photo and list are in the item's sheet.
+  const name = h("input", { type: "text", maxlength: "120", placeholder: t("shop_ph"), autocomplete: "off" });
+  const addItem = (text) => guard(async () => {
+    await api("POST", "/api/shopping", { name: text, list_id: list.id }); haptic();
+    state.refocusShop = true; render();
+  });
   const add = h("form", { class: "quick-add", onsubmit: async (e) => {
     e.preventDefault();
     if (!name.value.trim()) return;
-    await guard(async () => { await api("POST", "/api/shopping", { name: name.value, qty: qty.value, list_id: list.id }); haptic(); render(); });
-  } }, name, qty, h("button", { type: "submit", "aria-label": "+" }, "＋"));
+    await addItem(name.value);
+  } }, name, h("button", { type: "submit", "aria-label": "+" }, "＋"));
+  const sugBox = h("div", { class: "chips suggest" });
+  const history = await api("GET", "/api/shopping/history").catch(() => []);
+  const inList = items.filter((i) => !i.done).map((i) => normName(i.name));
+  const drawSug = () => {
+    const sugs = document.activeElement === name || name.value ? suggestItems(name.value, history, inList) : [];
+    fill(sugBox, sugs.map((sg) => h("button", { type: "button", class: "chip" + (sg.own ? " own" : ""),
+      onpointerdown: (e) => e.preventDefault(), // keep the keyboard open
+      onclick: () => { name.value = ""; addItem(sg.name); } },
+      sg.name,
+      sg.own && name.value ? h("span", { class: "forget", "aria-label": "✕", onclick: (e) => {
+        e.stopPropagation();
+        guard(async () => {
+          await api("DELETE", `/api/shopping/history?name=${encodeURIComponent(sg.name)}`);
+          history.splice(history.findIndex((x) => x.name === sg.name), 1); drawSug();
+        });
+      } }, " ✕") : null)));
+  };
+  name.addEventListener("input", drawSug);
+  name.addEventListener("focus", drawSug);
+  name.addEventListener("blur", () => setTimeout(drawSug, 150));
+  if (state.refocusShop) { state.refocusShop = false; setTimeout(() => name.focus(), 0); }
 
-  if (!items.length) { fill(view, shopSwitch(), tabs, taskRow, add, emptyState("panda", t("empty_shop"))); return; }
+  const linked = list.tasks.length
+    ? h("button", { type: "button", class: "link-btn linked-task", onclick: () => openTask({ id: list.tasks[0].id }) }, "🐾 " + list.tasks[0].title)
+    : null;
+  if (!items.length) { fill(view, shopSwitch(), tabs, add, sugBox, linked, emptyState("panda", t("empty_shop"))); return; }
   const open = items.filter((i) => !i.done), done = items.filter((i) => i.done);
-  fill(view, shopSwitch(), tabs, taskRow, add,
-    open.length ? [h("div", { class: "section-title" }, `${t("sec_to_buy")} (${open.length})`), ...open.map(shopCard)] : null,
+  fill(view, shopSwitch(), tabs, add, sugBox, linked,
+    open.map(shopCard),
     done.length ? [h("div", { class: "section-title" }, t("sec_basket")), ...done.map(shopCard),
       h("button", { class: "btn ghost", onclick: () => guard(async () => {
         const r = await api("POST", `/api/shopping/clear-done?list=${list.id}`); toast(t("cleared", { n: r.removed })); render();
       }) }, t("clear_bought"))] : null,
   );
+}
+
+// ---------- shopping suggestions ----------
+const normName = (x) => x.toLowerCase().replace(/ґ/g, "г").replace(/[ʼ'’`]/g, "").replace(/\s+/g, " ").trim();
+const LANG_COL = { uk: 0, en: 1, de: 2 };
+/** What you've bought before first (most often first), then common products. Leaves out what's already on the list. */
+function suggestItems(query, history, inList) {
+  const q = normName(query);
+  const seen = new Set(inList), out = [];
+  const push = (n, own) => { const k = normName(n); if (!seen.has(k)) { seen.add(k); out.push({ name: n, own }); } };
+  if (!q) { for (const x of history.slice(0, 8)) push(x.name, true); return out.slice(0, 8); }
+  const hit = (n) => { const k = normName(n); return k !== q && (k.startsWith(q) || k.includes(" " + q)); };
+  for (const x of history) if (hit(x.name)) push(x.name, true);
+  const cyr = /[а-яіїєґ]/i.test(query), col = LANG_COL[getLang()] ?? 0;
+  const starts = [], inside = [];
+  for (const p of PRODUCTS) {
+    const hits = p.filter(hit);
+    if (!hits.length) continue;
+    // Added in the language you typed: Cyrillic is Ukrainian; Latin is your app language if it matches, else the one that matched.
+    const pick = cyr ? p[0] : hits.includes(p[col]) && col ? p[col] : hits.find((x) => x !== p[0]) || hits[0];
+    (normName(pick).startsWith(q) ? starts : inside).push(pick);
+  }
+  for (const n of [...starts, ...inside]) push(n, false);
+  return out.slice(0, 8);
 }
 
 // "Make a task" from a list: short form with the title filled in; the task links to the list.
@@ -559,9 +677,18 @@ function openShopTaskForm(list) {
     h("button", { class: "btn", type: "submit" }, t("add_task"))));
 }
 
+const LIST_EMOJIS = ["🛒", "🥕", "🍎", "🥖", "🧀", "🥩", "🐟", "🍷", "☕", "🏠", "🧹", "🧴", "🧻", "💊", "🐾", "🐱", "🎁", "🎄", "👶", "🌱", "🔧", "👕", "📚", "✈️"];
+
+// List settings: emoji, name, linked task, delete.
 function openShopListForm(list) {
-  const emoji = h("input", { type: "text", maxlength: "4", value: list?.emoji || "🛒", class: "emoji-input" });
-  const name = h("input", { type: "text", maxlength: "40", placeholder: t("shop_list_ph"), value: list?.name || "" });
+  let emoji = list?.emoji || "🛒";
+  const name = h("input", { type: "text", maxlength: "40", placeholder: t("shop_list_ph"), value: list?.name || "", class: "big-input" });
+  const grid = h("div", { class: "emoji-grid" });
+  const own = h("input", { type: "text", maxlength: "8", placeholder: t("own_emoji"), class: "emoji-own" });
+  const drawGrid = () => fill(grid, LIST_EMOJIS.map((e) => h("button", { type: "button", class: e === emoji ? "on" : "",
+    onclick: () => { emoji = e; own.value = ""; drawGrid(); } }, e)));
+  own.addEventListener("input", () => { if (own.value.trim()) { emoji = own.value.trim(); drawGrid(); } });
+  drawGrid();
   const del = () => {
     const doIt = () => guard(async () => {
       await api("DELETE", `/api/shopping/lists/${list.id}`); state.shopList = null; closeSheet(); render();
@@ -571,17 +698,20 @@ function openShopListForm(list) {
   openSheet(h("form", { onsubmit: async (e) => {
     e.preventDefault();
     await guard(async () => {
-      const body = { name: name.value, emoji: emoji.value || "🛒" };
+      const body = { name: name.value, emoji: emoji || "🛒" };
       if (list) await api("PATCH", `/api/shopping/lists/${list.id}`, body);
       else { const made = await api("POST", "/api/shopping/lists", body); pickShopList(made.id); }
       closeSheet(); haptic(); render();
     });
   } },
-    h("h2", {}, h("img", { src: MASCOT.panda, alt: "" }), list ? `${list.emoji} ${list.name}` : t("shop_list_new")),
-    h("div", { class: "row" }, h("div", { style: "flex:0 0 72px" }, emoji), h("div", {}, name)),
+    h("h2", {}, h("img", { src: MASCOT.panda, alt: "" }), list ? t("shop_list_edit") : t("shop_list_new")),
+    name,
+    h("label", {}, t("list_icon")), grid, own,
     h("button", { class: "btn", type: "submit" }, t("save")),
+    list && !list.tasks.length ? h("button", { class: "btn ghost", type: "button", onclick: () => openShopTaskForm(list) }, t("make_task")) : null,
+    list && list.tasks.length ? h("button", { class: "btn ghost", type: "button", onclick: () => openTask({ id: list.tasks[0].id }) }, "🐾 " + list.tasks[0].title) : null,
     list && state.shopLists.length > 1 ? h("button", { class: "btn danger", type: "button", onclick: del }, t("shop_list_del")) : null));
-  setTimeout(() => name.focus(), 50);
+  if (!list) setTimeout(() => name.focus(), 50);
 }
 
 // Inside a task: the linked list's items, tick them off right there.
@@ -612,108 +742,200 @@ async function linkedShopBox(task, redraw) {
 function shopCard(item) {
   let thumb = null;
   if (item.has_photo) {
-    thumb = h("img", { class: "thumb", alt: "", onclick: () => openPhoto(item) });
+    thumb = h("img", { class: "thumb", alt: "" });
     photoUrl(item.id).then((u) => (thumb.src = u)).catch(() => {});
   }
-  const file = h("input", { type: "file", accept: "image/*", style: "display:none", onchange: async () => {
-    const f = file.files[0];
-    if (!f) return;
-    if (f.size > 8 * 1024 * 1024) { toast(t("photo_big")); return; }
-    await guard(async () => {
-      toast(t("uploading"));
-      await api("PUT", `/api/shopping/${item.id}/photo`, f, f.type || "image/jpeg");
-      photoCache.delete(item.id); render();
-    });
-  } });
   return h("div", { class: "card shop-item " + (item.done ? "done" : "") },
     h("button", { class: "check " + (item.done ? "done" : ""), "aria-label": "✓", onclick: (e) => guard(async () => {
       await api("PATCH", `/api/shopping/${item.id}`, { done: !item.done });
       if (!item.done) celebrate(e.clientX, e.clientY, ["🐼", "🛒"]);
       render();
     }) }, item.done ? "✓" : ""),
-    h("div", { class: "body", onclick: () => item.has_photo && openPhoto(item) },
-      h("div", { class: "title" }, item.name),
-      h("div", { class: "meta" }, item.qty ? h("span", {}, "× " + item.qty) : null, h("span", {}, t("by", { name: personName(item.added_by) })))),
-    thumb,
-    h("button", { class: "icon-btn", "aria-label": t("add_photo"), onclick: () => file.click() }, "📷"),
-    file,
+    h("div", { class: "body", onclick: () => openItem(item) },
+      h("div", { class: "title" }, item.name, item.qty ? h("span", { class: "qty-tag" }, " × " + item.qty) : null)),
+    thumb ? h("div", { onclick: () => openItem(item) }, thumb) : null,
   );
 }
 
-async function openPhoto(item) {
-  const img = h("img", { class: "photo-full", alt: item.name });
-  openSheet(h("div", {}, h("h2", {}, h("img", { src: MASCOT.panda, alt: "" }), item.name), img,
-    h("button", { class: "btn danger", onclick: () => guard(async () => {
-      await api("DELETE", `/api/shopping/${item.id}`); photoCache.delete(item.id); closeSheet(); render();
-    }) }, t("remove_item"))));
-  img.src = await photoUrl(item.id);
+/** Clipboard images are usually big PNGs: turn them into a JPEG of at most 2000 px so they fit the size limit. */
+async function shrinkPhoto(blob) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+    const canvas = h("canvas", { width: Math.max(1, Math.round(bmp.width * k)), height: Math.max(1, Math.round(bmp.height * k)) });
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height); // JPEG has no transparency
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    bmp.close();
+    return (await new Promise((done) => canvas.toBlob(done, "image/jpeg", 0.88))) || blob;
+  } catch { return blob; }
 }
 
-
-// ---------- weekly menu (in the Shopping tab) ----------
-const addDays = (iso, n) => { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); return localDate(d); };
-const COOK_ICON = (id) => (id === state.me.id ? "🙋" : id === state.partner?.id ? "💞" : "🏡");
-
-async function renderMenu() {
-  if (!state.menuWeek) state.menuWeek = localDate(mondayOf(new Date()));
-  const from = state.menuWeek;
-  const items = await api("GET", `/api/menu?from=${from}`);
-  const today = localDate();
-  const fmt = (iso, opts) => new Date(iso + "T00:00:00").toLocaleDateString(LOCALE[getLang()], opts);
-  const nav = h("div", { class: "cal-nav" },
-    h("button", { type: "button", class: "chip", onclick: () => { state.menuWeek = addDays(from, -7); render(); } }, "‹"),
-    h("strong", {}, `${fmt(from, { day: "numeric", month: "short" })} – ${fmt(addDays(from, 6), { day: "numeric", month: "short" })}`),
-    h("button", { type: "button", class: "chip", onclick: () => { state.menuWeek = addDays(from, 7); render(); } }, "›"));
-  const days = [...Array(7)].map((_, i) => {
-    const day = addDays(from, i);
-    const dishes = items.filter((m) => m.day === day);
-    return h("div", { class: "card menu-day " + (day === today ? "today" : "") },
-      h("div", { class: "menu-head" },
-        h("span", { class: "menu-date" }, fmt(day, { weekday: "short", day: "numeric" })),
-        h("button", { type: "button", class: "icon-btn", "aria-label": t("dish_add"), onclick: () => openDishForm(day, null) }, "＋")),
-      dishes.length ? dishes.map((m) => h("button", { type: "button", class: "dish", onclick: () => openDishForm(day, m) },
-        h("span", {}, COOK_ICON(m.cook_id)), h("span", { class: "dish-name" }, m.dish)))
-        : h("div", { class: "note" }, t("menu_empty_day")));
-  });
-  fill($("view"), shopSwitch(), nav, days);
-}
-
-function openDishForm(day, item) {
-  let cook = item ? item.cook_id : null;
-  const dish = h("input", { type: "text", maxlength: "120", placeholder: t("dish_ph"), value: item?.dish || "", class: "big-input" });
-  const ingredients = h("textarea", { maxlength: "2000", placeholder: t("ingredients_ph") });
-  let listId = state.shopLists[0]?.id ?? null;
+// Item sheet: change name, amount, list; add, paste or view a photo; delete.
+async function openItem(item) {
+  const name = h("input", { type: "text", maxlength: "120", value: item.name, class: "big-input" });
+  const qty = h("input", { type: "text", maxlength: "40", value: item.qty || "", placeholder: t("qty_ph") });
+  let listId = item.list_id;
   const listChips = h("div", { class: "chips" });
   const drawLists = () => fill(listChips, state.shopLists.map((l) => h("button", { type: "button", class: "chip " + (listId === l.id ? "on" : ""),
     onclick: () => { listId = l.id; drawLists(); } }, `${l.emoji} ${l.name}`)));
-  loadShopLists().then(() => { if (!state.shopLists.some((l) => l.id === listId)) listId = state.shopLists[0]?.id ?? null; drawLists(); }).catch(() => {});
+  drawLists();
+  const img = h("img", { class: "photo-full", alt: item.name, hidden: !item.has_photo });
+  // The sheet stays open after a photo is added, so a name or amount you're typing isn't lost.
+  let uploading = false;
+  const upload = async (f) => {
+    if (uploading) return;
+    if (f.size > 8 * 1024 * 1024) { toast(t("photo_big")); return; }
+    uploading = true;
+    await guard(async () => {
+      toast(t("uploading"));
+      await api("PUT", `/api/shopping/${item.id}/photo`, f, f.type || "image/jpeg");
+      const url = URL.createObjectURL(f);
+      photoCache.set(item.id, Promise.resolve(url));
+      item.has_photo = 1; img.src = url; img.hidden = false; pasteBox.hidden = true;
+      pickBtn.textContent = t("photo_change");
+      haptic(); toast(t("photo_added")); render();
+    });
+    uploading = false;
+  };
+  const uploadPasted = async (blob) => upload(await shrinkPhoto(blob));
+  const file = h("input", { type: "file", accept: "image/*", style: "display:none", onchange: async () => {
+    const f = file.files[0];
+    file.value = ""; // so the same file can be picked again
+    if (f) await upload(f);
+  } });
+  const pickBtn = h("button", { type: "button", class: "btn ghost", onclick: () => file.click() }, item.has_photo ? t("photo_change") : "📷 " + t("add_photo"));
+  // Where the app may not read the clipboard itself (some Telegram versions), this box takes a normal "Paste".
+  const pasteBox = h("div", { class: "paste-box", contenteditable: "true", role: "textbox", "aria-label": t("paste_here"), "data-ph": t("paste_here"), hidden: true });
+  const pasteBtn = h("button", { type: "button", class: "btn ghost", onclick: async () => {
+    let clip;
+    try { clip = await navigator.clipboard.read(); } catch { pasteBox.hidden = false; pasteBox.focus(); return; }
+    await guard(async () => {
+      for (const c of clip) {
+        const type = c.types.find((x) => x.startsWith("image/"));
+        if (type) { await uploadPasted(await c.getType(type)); return; }
+      }
+      toast(t("paste_none"));
+    });
+  } }, "📋 " + t("paste_photo"));
+  // Ctrl+V anywhere in this sheet. Pasting text into a field still works as usual.
+  const onPaste = (e) => {
+    if (!img.isConnected || !$("sheet").open) return;
+    const inBox = pasteBox.contains(e.target);
+    const typing = e.target instanceof Element && e.target.closest("input, textarea");
+    if (typing && e.clipboardData?.getData("text/plain")) return;
+    const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith("image/"));
+    if (f || inBox) e.preventDefault();
+    if (f) uploadPasted(f);
+    else if (inBox) toast(t("paste_none"));
+  };
+  document.addEventListener("paste", onPaste);
+  $("sheet").addEventListener("close", () => document.removeEventListener("paste", onPaste), { once: true });
+  openSheet(h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    await guard(async () => {
+      await api("PATCH", `/api/shopping/${item.id}`, { name: name.value, qty: qty.value, list_id: listId });
+      closeSheet(); haptic(); render();
+    });
+  } },
+    h("h2", {}, h("img", { src: MASCOT.panda, alt: "" }), t("item_edit")),
+    name,
+    h("label", {}, t("qty_label")), qty,
+    state.shopLists.length > 1 ? [h("label", {}, t("in_list")), listChips] : null,
+    img,
+    h("div", { class: "row" }, pickBtn, pasteBtn), file, pasteBox,
+    h("button", { class: "btn", type: "submit" }, t("save")),
+    h("button", { class: "btn danger", type: "button", onclick: () => guard(async () => {
+      await api("DELETE", `/api/shopping/${item.id}`); photoCache.delete(item.id); closeSheet(); render();
+    }) }, t("remove_item"))));
+  if (item.has_photo) img.src = await photoUrl(item.id).catch(() => "");
+}
+
+// ---------- cooking ideas (in the Shopping tab) ----------
+const COOK_ICON = (id) => (id === state.me.id ? "🙋" : id === state.partner?.id ? "💞" : "🏡");
+const ingredientCount = (i) => (i.ingredients ? i.ingredients.split("\n").filter(Boolean).length : 0);
+
+function voteLabel(i) {
+  const v = i.votes || [];
+  if (!v.length) return null;
+  if (v.length > 1) return t("votes_both");
+  return v[0] === state.me.id ? t("votes_mine") : t("votes_one", { name: personName(v[0]) });
+}
+
+async function renderIdeas() {
+  const ideas = await api("GET", "/api/ideas");
+  const open = ideas.filter((i) => !i.done), cooked = ideas.filter((i) => i.done);
+  const dish = h("input", { type: "text", maxlength: "120", placeholder: t("dish_ph") });
+  const add = h("form", { class: "quick-add", onsubmit: async (e) => {
+    e.preventDefault();
+    if (!dish.value.trim()) return;
+    await guard(async () => { await api("POST", "/api/ideas", { dish: dish.value }); haptic(); render(); });
+  } }, dish, h("button", { type: "submit", "aria-label": "+" }, "＋"));
+  const nVotes = (i) => (i.votes || []).length;
+  open.sort((a, b) => nVotes(b) - nVotes(a)); // dishes you both want go first
+  const pick = open.length > 1 ? h("button", { type: "button", class: "btn ghost", onclick: (e) => {
+    // Freia listens to votes: each "😋" is one more ticket in her bowl.
+    const bowl = open.flatMap((i) => Array(1 + nVotes(i)).fill(i));
+    const idea = bowl[randomIndex(bowl.length)];
+    celebrate(e.clientX, e.clientY, ["🐾", "🍳", "😋"]);
+    toast(t("freia_picked_dish", { dish: idea.dish }), 4000);
+    setTimeout(() => openIdeaForm(idea), 700);
+  } }, t("freia_decides_dish")) : null;
+  const card = (i) => h("div", { class: "card shop-item " + (i.done ? "done" : "") },
+    h("button", { class: "check " + (i.done ? "done" : ""), "aria-label": "✓", onclick: (e) => guard(async () => {
+      await api("PATCH", `/api/ideas/${i.id}`, { done: !i.done });
+      if (!i.done) celebrate(e.clientX, e.clientY, ["😋", "🍳"]); render();
+    }) }, i.done ? "✓" : ""),
+    h("div", { class: "body", onclick: () => openIdeaForm(i) },
+      h("div", { class: "title" }, i.dish),
+      h("div", { class: "meta" }, h("span", {}, COOK_ICON(i.cook_id) + " " + (i.cook_id ? personName(i.cook_id) : t("together").replace(/^\S+\s/, ""))),
+        ingredientCount(i) ? h("span", {}, "🛒 " + ingredientCount(i)) : null,
+        voteLabel(i) ? h("span", { class: "vote-who" }, voteLabel(i)) : null)),
+    i.done ? null : h("button", { type: "button", class: "vote-btn " + ((i.votes || []).includes(state.me.id) ? "on" : ""),
+      "aria-label": t("vote_want"), onclick: (e) => guard(async () => {
+        const r = await api("POST", `/api/ideas/${i.id}/vote`);
+        if (r.voted) celebrate(e.clientX, e.clientY, r.votes.length > 1 ? ["😋", "💞", "🍳"] : ["😋"]); else haptic();
+        if (r.voted && r.votes.length > 1) toast(t("votes_both_toast", { dish: i.dish }), 3000);
+        render();
+      }) }, "😋", nVotes(i) ? h("small", {}, " " + nVotes(i)) : null));
+  fill($("view"), shopSwitch(), add, pick,
+    open.length ? [h("div", { class: "section-title" }, `${t("sec_ideas")} (${open.length})`), ...open.map(card)] : emptyState("panda", t("ideas_empty")),
+    cooked.length ? [h("div", { class: "section-title" }, t("sec_cooked")), ...cooked.slice(0, 20).map(card)] : null);
+}
+
+function openIdeaForm(item) {
+  let cook = item.cook_id;
+  const dish = h("input", { type: "text", maxlength: "120", value: item.dish, class: "big-input" });
+  const ingredients = h("textarea", { maxlength: "2000", placeholder: t("ingredients_ph") });
+  ingredients.value = item.ingredients || "";
+  let listId = null;
+  const listChips = h("div", { class: "chips" });
+  const drawLists = () => fill(listChips, state.shopLists.map((l) => h("button", { type: "button", class: "chip " + (listId === l.id ? "on" : ""),
+    onclick: () => { listId = l.id; drawLists(); } }, `${l.emoji} ${l.name}`)));
+  loadShopLists().then(() => { listId = state.shopLists[0]?.id ?? null; drawLists(); }).catch(() => {});
   const cookSeg = h("div", { class: "seg" });
   const drawCook = () => fill(cookSeg, [[state.me.id, "🙋 " + state.me.name], [state.partner.id, "💞 " + partnerTabLabel()], [null, t("together")]].map(([v, label]) =>
     h("button", { type: "button", class: cook === v ? "on" : "", onclick: () => { cook = v; drawCook(); } }, label)));
   drawCook();
+  const saveIdea = () => api("PATCH", `/api/ideas/${item.id}`, { dish: dish.value, cook_id: cook, ingredients: ingredients.value });
   openSheet(h("form", { onsubmit: async (e) => {
     e.preventDefault();
-    await guard(async () => {
-      if (item) await api("PATCH", `/api/menu/${item.id}`, { dish: dish.value, cook_id: cook });
-      else await api("POST", "/api/menu", { day, dish: dish.value, cook_id: cook });
-      const names = ingredients.value.split(/\n|,/).map((x) => x.trim()).filter(Boolean);
-      if (names.length && listId) {
-        const r = await api("POST", "/api/shopping/bulk", { list_id: listId, names });
-        toast(t("ingredients_added", { n: r.added }));
-      }
-      closeSheet(); haptic(); render();
-    });
+    await guard(async () => { await saveIdea(); closeSheet(); haptic(); render(); });
   } },
-    h("h2", {}, h("img", { src: MASCOT.panda, alt: "" }), new Date(day + "T00:00:00").toLocaleDateString(LOCALE[getLang()], { weekday: "long", day: "numeric", month: "long" })),
+    h("h2", {}, h("img", { src: MASCOT.panda, alt: "" }), "🍳 " + item.dish),
     dish,
     h("label", {}, t("who_cooks")), cookSeg,
     h("label", {}, t("ingredients")), ingredients,
-    listChips,
     h("button", { class: "btn", type: "submit" }, t("save")),
-    item ? h("button", { class: "btn danger", type: "button", onclick: () => guard(async () => {
-      await api("DELETE", `/api/menu/${item.id}`); closeSheet(); render();
-    }) }, t("dish_del")) : null));
-  setTimeout(() => dish.focus(), 50);
+    h("label", {}, t("to_list")), listChips,
+    h("button", { class: "btn ghost", type: "button", onclick: () => guard(async () => {
+      await saveIdea();
+      const r = await api("POST", `/api/ideas/${item.id}/shop`, { list_id: listId });
+      toast(r.added ? t("ingredients_added", { n: r.added }) : t("ingredients_none")); closeSheet(); render();
+    }) }, t("ingredients_to_list")),
+    h("button", { class: "btn danger", type: "button", onclick: () => guard(async () => {
+      await api("DELETE", `/api/ideas/${item.id}`); closeSheet(); render();
+    }) }, t("dish_del"))));
 }
 
 // ---------- proposals: "Ти, я і кебаб?" ----------
@@ -838,6 +1060,26 @@ function openTodoistSheet() {
   openSheet(box);
 }
 
+// Notifications: ask Telegram to let the bot write (no need to find the bot and press Start), then send a test.
+async function enableNotifications() {
+  const granted = await new Promise((resolve) => {
+    if (tg?.requestWriteAccess) { try { tg.requestWriteAccess((ok) => resolve(ok)); return; } catch {} }
+    resolve(null);
+  });
+  if (granted === false) { toast(t("notify_denied")); return; }
+  if (granted) await api("PATCH", "/api/me", { can_notify: true });
+  const r = await api("POST", "/api/me/test-notify");
+  state.me.can_notify = r.ok;
+  toast(r.ok ? t("notify_ok") : t("notify_fail", { error: r.error || "?" }), 5000);
+  render();
+}
+function notifyBanner() {
+  if (state.me.can_notify) return null;
+  return h("div", { class: "card proposal" }, h("div", { class: "body" },
+    h("div", { class: "title" }, t("notify_off")),
+    h("div", { class: "answer-row" }, h("button", { type: "button", class: "chip", onclick: () => guard(enableNotifications) }, t("notify_turn_on")))));
+}
+
 function openNameSheet() {
   const input = h("input", { type: "text", maxlength: "40", value: state.me.custom_name ? state.me.name : "", placeholder: state.me.name, class: "big-input" });
   const save = (value) => guard(async () => {
@@ -862,6 +1104,7 @@ async function renderSettings() {
 
   const look = h("div", { class: "group" },
     rowItem("🙋", t("my_name"), h("span", { class: "row-value" }, state.me.name), openNameSheet),
+    rowItem("🔔", t("notifications"), h("span", { class: "row-value" }, state.me.can_notify ? t("notify_on_test") : t("notify_turn_on")), () => guard(enableNotifications)),
     rowItem("🌗", t("theme").replace(/^\S+\s/, ""), mini([["auto", "✨"], ["light", "☀️"], ["dark", "🌙"]], getThemePref(), (v) => { setThemePref(v); haptic(); render(); })),
     rowItem("🌍", t("language").replace(/^\S+\s/, ""), mini([["uk", "🇺🇦"], ["en", "🇬🇧"], ["de", "🇩🇪"]], getLang(), (v) => guard(async () => {
       await api("PATCH", "/api/me", { lang: v }); state.me.lang = v; setLang(v); applyStaticTexts(); haptic(); render();
@@ -1039,6 +1282,8 @@ async function start() {
     $("fab").style.display = "none";
   };
   if (!tg?.initData) return stop(t("open_from_bot"));
+  offline.init(authHeaders, { onStatus: showNetStatus, onSynced: () => { toast(t("net_synced")); render(); } });
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
   try {
     const info = await api("GET", "/api/me");
     Object.assign(state, { me: info.me, partner: info.partner, emojis: info.emojis, todoistConnected: info.todoist_connected, calendarConnected: info.calendar_connected });
@@ -1048,5 +1293,14 @@ async function start() {
   setLang(state.me.lang);
   applyStaticTexts();
   render();
+  openDeepLink();
+}
+
+// A bot notification's button opens the app at "/?task=123": go straight to that task.
+function openDeepLink() {
+  const m = location.search.match(/[?&]task=(\d+)/) || String(tg?.initDataUnsafe?.start_param || "").match(/^task_(\d+)$/);
+  if (!m) return;
+  history.replaceState(null, "", location.pathname + location.hash);
+  openTask({ id: Number(m[1]) }).catch(() => {});
 }
 start();

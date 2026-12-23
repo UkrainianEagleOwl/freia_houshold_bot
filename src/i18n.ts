@@ -58,6 +58,7 @@ export function trError(lang: Lang, msg: string): string {
 }
 
 const BOT = {
+  test: { uk: "🔔 Перевірка: сповіщення працюють! 🐾", en: "🔔 Test: notifications work! 🐾", de: "🔔 Test: Benachrichtigungen funktionieren! 🐾" },
   proposal: { uk: "💌 {name}: «{text}»", en: "💌 {name}: “{text}”", de: "💌 {name}: „{text}“" },
   ans_yes: { uk: "😍 Так!", en: "😍 Yes!", de: "😍 Ja!" },
   ans_no: { uk: "🙅 Ні", en: "🙅 No", de: "🙅 Nein" },
@@ -66,6 +67,10 @@ const BOT = {
   yourAnswer: { uk: "Твоя відповідь: {answer}", en: "Your answer: {answer}", de: "Deine Antwort: {answer}" },
   alreadyAnswered: { uk: "Уже є відповідь 🐾", en: "Already answered 🐾", de: "Schon beantwortet 🐾" },
   open: { uk: "🏡 Відкрити наш дім", en: "🏡 Open our home", de: "🏡 Unser Zuhause öffnen" },
+  openTask: { uk: "🐾 Відкрити справу", en: "🐾 Open the task", de: "🐾 Aufgabe öffnen" },
+  due: { uk: "📅 Термін: {date}", en: "📅 Due: {date}", de: "📅 Fällig: {date}" },
+  today: { uk: "сьогодні", en: "today", de: "heute" },
+  tomorrow: { uk: "завтра", en: "tomorrow", de: "morgen" },
   start: {
     uk: "Привіт! 🐾 Фрея, панда і пугач уже чекають. Я напишу, коли для тебе буде щось нове.",
     en: "Hi! 🐾 Freia, the panda and the eagle-owl are waiting. I'll ping you when there's something new for you.",
@@ -76,9 +81,9 @@ const BOT = {
     en: "Sorry, this is a private family app 🐾",
     de: "Sorry, das ist eine private Familien-App 🐾",
   },
-  newTask: { uk: "🐾 Нова справа для тебе від: {name}", en: "🐾 New task for you from {name}.", de: "🐾 Neue Aufgabe für dich von {name}." },
-  done: { uk: "🎉 {name}: справу виконано ✅", en: "🎉 {name}: task done ✅", de: "🎉 {name}: Aufgabe erledigt ✅" },
-  comment: { uk: "💬 {name}: новий коментар", en: "💬 {name}: new comment", de: "💬 {name}: neuer Kommentar" },
+  newTask: { uk: "🐾 {name} доручає тобі справу:", en: "🐾 {name} has a task for you:", de: "🐾 {name} hat eine Aufgabe für dich:" },
+  done: { uk: "🎉 {name} виконує твою справу ✅", en: "🎉 {name} finished your task ✅", de: "🎉 {name} hat deine Aufgabe erledigt ✅" },
+  comment: { uk: "💬 {name} коментує справу:", en: "💬 {name} commented on a task:", de: "💬 {name} hat eine Aufgabe kommentiert:" },
   rpsChallenge: {
     uk: "✊✌️✋ {name} кидає тобі виклик: камінь-ножиці-папір! Хто програє, той і робить 😼",
     en: "✊✌️✋ {name} challenges you to rock-paper-scissors! Loser does the task 😼",
@@ -95,9 +100,9 @@ const BOT = {
     de: "🎉 Schere-Stein-Papier: du hast gewonnen! {name} macht die Aufgabe.",
   },
   reminder: {
-    uk: "🦉 Угу! Пугач нагадує: є справа на зараз. Зазирни в наш дім 🏡",
-    en: "🦉 Hoo! The eagle-owl reminds you: there's a task for now. Take a look at our home 🏡",
-    de: "🦉 Uhu! Der Uhu erinnert dich: Jetzt steht eine Aufgabe an. Schau in unser Zuhause 🏡",
+    uk: "🦉 Угу! Пугач нагадує про справу:",
+    en: "🦉 Hoo! The eagle-owl reminds you about a task:",
+    de: "🦉 Uhu! Der Uhu erinnert dich an eine Aufgabe:",
   },
   rpsTie: {
     uk: "🤝 Камінь-ножиці-папір: нічия! Ще раз?",

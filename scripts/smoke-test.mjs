@@ -50,6 +50,9 @@ check("home list shows all tasks", home.body.length === 2 && home.body.some((x) 
 check("partner word default", (await call(me, "GET", "/api/me")).body.me.partner_word === "f");
 check("partner word set", (await call(her, "PATCH", "/api/me", { partner_word: "m" })).status === 200 && (await call(her, "GET", "/api/me")).body.me.partner_word === "m");
 check("bad partner word", (await call(her, "PATCH", "/api/me", { partner_word: "x" })).status === 400);
+check("notify off at first", (await call(her, "GET", "/api/me")).body.me.can_notify === false);
+check("turn notify on", (await call(her, "PATCH", "/api/me", { can_notify: true })).status === 200 && (await call(her, "GET", "/api/me")).body.me.can_notify === true);
+check("test notify answers", (await call(her, "POST", "/api/me/test-notify")).status === 200);
 check("set my name", (await call(me, "PATCH", "/api/me", { name: "Дмитро" })).status === 200);
 check("name shown to me", (await call(me, "GET", "/api/me")).body.me.name === "Дмитро");
 check("name shown to partner", (await call(her, "GET", "/api/me")).body.partner.name === "Дмитро");
@@ -91,6 +94,10 @@ check("photo download (no login) -> 401", (await call(null, "GET", `/api/shoppin
 check("tick item", (await call(her, "PATCH", `/api/shopping/${s.body.id}`, { done: true })).status === 200);
 check("clear bought", (await call(her, "POST", "/api/shopping/clear-done")).body.removed === 1);
 
+const offlineAdd = await call(me, "POST", "/api/shopping", { name: "Offline ticked", done: true });
+check("add already-ticked item (offline sync)", offlineAdd.status === 201 && offlineAdd.body.done === 1);
+await call(me, "DELETE", `/api/shopping/${offlineAdd.body.id}`);
+
 // several shopping lists, linked to a task
 const lists = (await call(me, "GET", "/api/shopping/lists")).body;
 check("3 starter lists", Array.isArray(lists) && lists.length === 3, JSON.stringify(lists));
@@ -110,17 +117,29 @@ check("delete list", (await call(me, "DELETE", `/api/shopping/lists/${vet.body.i
 check("task unlinked", (await call(me, "GET", `/api/tasks/${shopTask.body.id}`)).body.shop_list_id === null);
 await call(me, "DELETE", `/api/tasks/${shopTask.body.id}`);
 
-// weekly menu
-const dish = await call(me, "POST", "/api/menu", { day: "2026-12-14", dish: "Борщ", cook_id: B });
-check("add dish", dish.status === 201 && dish.body.cook_id === B);
-check("bad dish date", (await call(me, "POST", "/api/menu", { day: "monday", dish: "x" })).status === 400);
-const week = await call(her, "GET", "/api/menu?from=2026-12-14");
-check("menu week", week.body.length === 1 && week.body[0].dish === "Борщ");
-check("next week empty", (await call(her, "GET", "/api/menu?from=2026-12-21")).body.length === 0);
-check("edit dish", (await call(her, "PATCH", `/api/menu/${dish.body.id}`, { dish: "Вареники", cook_id: null })).status === 200);
-const bulk = await call(me, "POST", "/api/shopping/bulk", { names: ["Буряк", "Капуста", " "] });
-check("ingredients to list", bulk.status === 201 && bulk.body.added === 2);
-check("delete dish", (await call(me, "DELETE", `/api/menu/${dish.body.id}`)).status === 200);
+// drag and drop order inside one date
+const d1 = await call(me, "POST", "/api/tasks", { title: "First", due_date: "2026-12-19" });
+const d2 = await call(me, "POST", "/api/tasks", { title: "Second", due_date: "2026-12-19" });
+check("reorder", (await call(me, "POST", "/api/tasks/reorder", { ids: [d2.body.id, d1.body.id] })).status === 200);
+const ordered = (await call(me, "GET", "/api/tasks?scope=home")).body.filter((x) => x.due_date === "2026-12-19").map((x) => x.title);
+check("order kept", ordered.join() === "Second,First", ordered.join());
+await call(me, "DELETE", `/api/tasks/${d1.body.id}`); await call(me, "DELETE", `/api/tasks/${d2.body.id}`);
+
+// cooking ideas
+const idea = await call(me, "POST", "/api/ideas", { dish: "Борщ", ingredients: "Буряк, Капуста\n\nМорква", cook_id: B });
+check("add idea", idea.status === 201 && idea.body.ingredients === "Буряк\nКапуста\nМорква" && idea.body.cook_id === B);
+check("ideas list", (await call(her, "GET", "/api/ideas")).body.some((i) => i.id === idea.body.id));
+const v1 = await call(me, "POST", `/api/ideas/${idea.body.id}/vote`);
+const v2 = await call(her, "POST", `/api/ideas/${idea.body.id}/vote`);
+check("both vote for a dish", v1.body.voted && v2.body.votes.length === 2);
+check("ideas list shows votes", (await call(me, "GET", "/api/ideas")).body.find((i) => i.id === idea.body.id).votes.length === 2);
+check("vote again takes it back", (await call(me, "POST", `/api/ideas/${idea.body.id}/vote`)).body.voted === false);
+const toList = await call(her, "POST", `/api/ideas/${idea.body.id}/shop`, {});
+check("ingredients to list", toList.body.added === 3);
+check("mark cooked", (await call(her, "PATCH", `/api/ideas/${idea.body.id}`, { done: true })).status === 200
+  && (await call(me, "GET", "/api/ideas")).body.find((i) => i.id === idea.body.id).cooked_at > 0);
+check("bad cook rejected", (await call(me, "POST", "/api/ideas", { dish: "x", cook_id: 999 })).status === 400);
+check("delete idea", (await call(me, "DELETE", `/api/ideas/${idea.body.id}`)).status === 200);
 
 // proposals
 const prop = await call(me, "POST", "/api/proposals", { text: "Ти, я і кебаб?" });
@@ -185,5 +204,10 @@ check("non-link rejected", (await call(me, "PUT", "/api/calendar/link", { url: "
 const page = await fetch(BASE + "/");
 check("page served with CSP", page.status === 200 && (page.headers.get("content-security-policy") || "").includes("default-src 'self'"));
 
+// suggestions remember what was bought
+const hist = (await call(me, "GET", "/api/shopping/history")).body;
+check("shopping history remembers items", Array.isArray(hist) && hist.length > 0 && hist.every((x) => x.name && x.uses >= 1));
+await call(me, "DELETE", `/api/shopping/history?name=${encodeURIComponent(hist[0].name)}`);
+check("forget a suggestion", !(await call(me, "GET", "/api/shopping/history")).body.some((x) => x.name === hist[0].name));
 console.log(failed ? `\n${failed} check(s) failed` : "\nAll checks passed 🐾🦉🐼");
 process.exit(failed ? 1 : 0);

@@ -2,7 +2,7 @@ import type { Env, User } from "./env";
 import { authenticate, allowedIds, withShownName } from "./auth";
 import { encrypt, decrypt } from "./crypto";
 import { json, error, HttpError, readJson, str, SECURITY_HEADERS } from "./http";
-import { handleWebhook, notify, sendProposal, answerProposal, ANSWERS, type Answer } from "./telegram";
+import { handleWebhook, notify, testNotify, sendProposal, answerProposal, ANSWERS, type Answer } from "./telegram";
 import * as todoist from "./todoist";
 import { parseIcs } from "./ical";
 import { LANGS, asLang, trError } from "./i18n";
@@ -51,7 +51,7 @@ route("GET", "/api/me", async ({ env, me }) => {
   const todoistRow = await env.DB.prepare("SELECT 1 FROM integrations WHERE user_id = ? AND kind = 'todoist'").bind(me.tg_id).first();
   const icalRow = await env.DB.prepare("SELECT 1 FROM integrations WHERE user_id = ? AND kind = 'ical'").bind(me.tg_id).first();
   return json({
-    me: { id: me.tg_id, name: me.first_name, custom_name: !!me.display_name, lang: asLang(me.lang),
+    me: { id: me.tg_id, name: me.first_name, custom_name: !!me.display_name, lang: asLang(me.lang), can_notify: !!me.can_notify,
       // Default: the first allowed person calls the partner tab "Кохана", the second "Коханий".
       partner_word: (me as any).partner_word ?? (allowedIds(env)[0] === me.tg_id ? "f" : "m") },
     partner: partner
@@ -75,11 +75,19 @@ route("PATCH", "/api/me", async ({ req, env, me }) => {
     const name = str(body.name, "name", 40, false).trim();
     await env.DB.prepare("UPDATE users SET display_name = ? WHERE tg_id = ?").bind(name || null, me.tg_id).run();
   }
+  // Set after the person allowed messages in the app (Telegram's requestWriteAccess).
+  if (body.can_notify === true) await env.DB.prepare("UPDATE users SET can_notify = 1 WHERE tg_id = ?").bind(me.tg_id).run();
   if (body.partner_word !== undefined) {
     if (!["f", "m", "name"].includes(body.partner_word as string)) throw new HttpError(400, "Unknown option");
     await env.DB.prepare("UPDATE users SET partner_word = ? WHERE tg_id = ?").bind(body.partner_word, me.tg_id).run();
   }
   return json({ ok: true });
+});
+
+route("POST", "/api/me/test-notify", async (c) => {
+  const err = await testNotify(c.env, appUrl(c), c.me);
+  if (!err) await c.env.DB.prepare("UPDATE users SET can_notify = 1 WHERE tg_id = ?").bind(c.me.tg_id).run();
+  return json({ ok: !err, error: err });
 });
 
 // ---------- tasks ----------
@@ -108,10 +116,18 @@ route("GET", "/api/tasks", async ({ env, url }) => {
   const { results } = await env.DB.prepare(
     `${TASK_SELECT} WHERE ${where}
      ORDER BY CASE t.status WHEN 'doing' THEN 0 WHEN 'todo' THEN 1 WHEN 'later' THEN 2 ELSE 3 END,
-              t.due_date IS NULL, t.due_date, t.priority, t.updated_at DESC
+              t.due_date IS NULL, t.due_date, t.position, t.priority, t.updated_at DESC
      LIMIT 1000`
   ).bind(...binds).all<any>();
   return json(results.map(shapeTask));
+});
+
+// Drag and drop: the ids of one date group in their new order.
+route("POST", "/api/tasks/reorder", async ({ req, env }) => {
+  const body = await readJson(req);
+  const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter((n: number) => Number.isSafeInteger(n) && n > 0).slice(0, 200) : [];
+  if (ids.length) await env.DB.batch(ids.map((id: number, i: number) => env.DB.prepare("UPDATE tasks SET position = ? WHERE id = ?").bind(i + 1, id)));
+  return json({ ok: true });
 });
 
 route("GET", "/api/tasks/:id", async ({ env, params }) => {
@@ -162,7 +178,7 @@ route("POST", "/api/tasks", async (c) => {
   }
   if (assignee && assignee !== me.tg_id) {
     const partner = await partnerOf(env, me);
-    c.waitUntil(notify(env, appUrl(c), partner, "newTask", { name: me.first_name }));
+    c.waitUntil(notify(env, appUrl(c), partner, "newTask", { name: me.first_name }, { id: row.id, title, due_date: due }));
   }
   return json(shapeTask(row), 201);
 });
@@ -209,9 +225,9 @@ route("PATCH", "/api/tasks/:id", async (c) => {
 
   const partner = await partnerOf(env, me);
   if (partner && assignee === partner.tg_id && task.assignee_id !== partner.tg_id) {
-    c.waitUntil(notify(env, appUrl(c), partner, "newTask", { name: me.first_name }));
+    c.waitUntil(notify(env, appUrl(c), partner, "newTask", { name: me.first_name }, { id: task.id, title, due_date: due }));
   } else if (partner && (status === "done" || repeatedTo) && task.status !== "done" && task.created_by === partner.tg_id) {
-    c.waitUntil(notify(env, appUrl(c), partner, "done", { name: me.first_name }));
+    c.waitUntil(notify(env, appUrl(c), partner, "done", { name: me.first_name }, { id: task.id, title }));
   }
   return json({ ...shapeTask(row), repeated_to: repeatedTo });
 });
@@ -326,7 +342,7 @@ route("POST", "/api/tasks/:id/comments", async (c) => {
   ).bind(task.id, me.tg_id, text, now()).first();
   const partner = await partnerOf(env, me);
   if (partner && (task.assignee_id === partner.tg_id || task.created_by === partner.tg_id || task.assignee_id === null)) {
-    c.waitUntil(notify(env, appUrl(c), partner, "comment", { name: me.first_name }));
+    c.waitUntil(notify(env, appUrl(c), partner, "comment", { name: me.first_name }, { id: task.id, title: task.title, comment: text }));
   }
   return json(row, 201);
 });
@@ -365,21 +381,21 @@ route("POST", "/api/tasks/:id/rps", async (c) => {
       `INSERT INTO rps_moves (task_id, user_id, move, created_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(task_id, user_id) DO UPDATE SET move = excluded.move, created_at = excluded.created_at`
     ).bind(task.id, me.tg_id, move, now()).run();
-    c.waitUntil(notify(env, appUrl(c), partner, "rpsChallenge", { name: me.first_name }));
+    c.waitUntil(notify(env, appUrl(c), partner, "rpsChallenge", { name: me.first_name }, { id: task.id, title: task.title }));
     return json({ waiting: true });
   }
 
   // Both have played: settle it and clear the moves so a new game can start.
   await env.DB.prepare("DELETE FROM rps_moves WHERE task_id = ?").bind(task.id).run();
   if (theirs.move === move) {
-    c.waitUntil(notify(env, appUrl(c), partner, "rpsTie"));
+    c.waitUntil(notify(env, appUrl(c), partner, "rpsTie", {}, { id: task.id, title: task.title }));
     return json({ result: "tie", mine: move, theirs: theirs.move });
   }
   const iWin = BEATS[move] === theirs.move;
   const loser = iWin ? partner.tg_id : me.tg_id;
   await env.DB.prepare("UPDATE tasks SET assignee_id = ?, status = CASE WHEN status = 'done' THEN 'done' ELSE 'todo' END, updated_at = ? WHERE id = ?")
     .bind(loser, now(), task.id).run();
-  c.waitUntil(notify(env, appUrl(c), partner, iWin ? "rpsYouLose" : "rpsYouWin", { name: me.first_name }));
+  c.waitUntil(notify(env, appUrl(c), partner, iWin ? "rpsYouLose" : "rpsYouWin", { name: me.first_name }, { id: task.id, title: task.title }));
   return json({ result: iWin ? "win" : "lose", mine: move, theirs: theirs.move, assignee_id: loser });
 });
 
@@ -457,10 +473,29 @@ route("POST", "/api/shopping", async ({ req, env, me }) => {
   const name = str(body.name, "name", 120);
   const qty = str(body.qty, "qty", 40, false);
   const listId = await listIdOrFirst(env, body.list_id);
+  const done = body.done ? 1 : 0; // an item added and ticked while offline arrives already done
   const row = await env.DB.prepare(
-    "INSERT INTO shopping_items (list_id, name, qty, added_by, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id, list_id, name, qty, done, 0 AS has_photo, added_by, created_at"
-  ).bind(listId, name, qty, me.tg_id, now()).first();
+    "INSERT INTO shopping_items (list_id, name, qty, done, added_by, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, list_id, name, qty, done, 0 AS has_photo, added_by, created_at"
+  ).bind(listId, name, qty, done, me.tg_id, now()).first();
+  await rememberStmt(env, name).run();
   return json(row, 201);
+});
+
+// Suggestions: remember what was bought, so the next time it's one tap.
+const historyKey = (name: string) => name.trim().toLowerCase();
+const rememberStmt = (env: Env, name: string) => env.DB.prepare(
+  "INSERT INTO shop_history (name_key, name, uses, last_used) VALUES (?, ?, 1, ?) ON CONFLICT(name_key) DO UPDATE SET name = excluded.name, uses = uses + 1, last_used = excluded.last_used"
+).bind(historyKey(name), name.trim(), now());
+
+route("GET", "/api/shopping/history", async ({ env }) => {
+  const { results } = await env.DB.prepare("SELECT name, uses FROM shop_history ORDER BY uses DESC, last_used DESC LIMIT 400").all();
+  return json(results);
+});
+
+route("DELETE", "/api/shopping/history", async ({ env, url }) => {
+  const name = url.searchParams.get("name") ?? "";
+  await env.DB.prepare("DELETE FROM shop_history WHERE name_key = ?").bind(historyKey(name)).run();
+  return json({ ok: true });
 });
 
 route("PATCH", "/api/shopping/:id", async ({ req, env, params }) => {
@@ -532,46 +567,80 @@ route("POST", "/api/shopping/bulk", async ({ req, env, me }) => {
   const listId = await listIdOrFirst(env, body.list_id);
   const names = (Array.isArray(body.names) ? body.names : [])
     .filter((x: unknown): x is string => typeof x === "string" && !!x.trim()).slice(0, 40).map((x: string) => x.trim().slice(0, 120));
-  if (names.length) await env.DB.batch(names.map((n: string) =>
-    env.DB.prepare("INSERT INTO shopping_items (list_id, name, qty, added_by, created_at) VALUES (?, ?, '', ?, ?)").bind(listId, n, me.tg_id, now())));
+  if (names.length) await env.DB.batch(names.flatMap((n: string) => [
+    env.DB.prepare("INSERT INTO shopping_items (list_id, name, qty, added_by, created_at) VALUES (?, ?, '', ?, ?)").bind(listId, n, me.tg_id, now()),
+    rememberStmt(env, n)]));
   return json({ added: names.length, list_id: listId }, 201);
 });
 
-// ---------- weekly menu ----------
-route("GET", "/api/menu", async ({ env, url }) => {
-  const from = dateOrNull(url.searchParams.get("from"));
-  if (!from) throw new HttpError(400, "Date must look like 2026-12-31");
-  const to = new Date(Date.parse(from + "T00:00:00Z") + 6 * 86400000).toISOString().slice(0, 10);
-  const { results } = await env.DB.prepare("SELECT * FROM menu_items WHERE day >= ? AND day <= ? ORDER BY day, id").bind(from, to).all();
+// ---------- cooking ideas ----------
+function ingredientsText(v: unknown): string {
+  if (v === undefined || v === null) return "";
+  const text = str(v, "ingredients", 2000, false);
+  return text.split(/\n|,/).map((x) => x.trim()).filter(Boolean).slice(0, 40).join("\n");
+}
+
+route("GET", "/api/ideas", async ({ env }) => {
+  const { results } = await env.DB.prepare(
+    "SELECT i.*, (SELECT group_concat(user_id) FROM idea_votes v WHERE v.idea_id = i.id) AS votes FROM cook_ideas i ORDER BY done, COALESCE(cooked_at, created_at) DESC LIMIT 300"
+  ).all<any>();
+  for (const r of results) r.votes = r.votes ? String(r.votes).split(",").map(Number) : [];
   return json(results);
 });
 
-route("POST", "/api/menu", async ({ req, env, me }) => {
+route("POST", "/api/ideas", async ({ req, env, me }) => {
   const body = await readJson(req);
-  const day = dateOrNull(body.day);
-  if (!day) throw new HttpError(400, "Date must look like 2026-12-31");
   const dish = str(body.dish, "dish", 120);
   const cook = await assigneeOrNull(env, body.cook_id);
-  const row = await env.DB.prepare("INSERT INTO menu_items (day, dish, cook_id, added_by, created_at) VALUES (?, ?, ?, ?, ?) RETURNING *")
-    .bind(day, dish, cook, me.tg_id, now()).first();
+  const row = await env.DB.prepare("INSERT INTO cook_ideas (dish, ingredients, cook_id, added_by, created_at) VALUES (?, ?, ?, ?, ?) RETURNING *")
+    .bind(dish, ingredientsText(body.ingredients), cook, me.tg_id, now()).first();
   return json(row, 201);
 });
 
-route("PATCH", "/api/menu/:id", async ({ req, env, params }) => {
+route("PATCH", "/api/ideas/:id", async ({ req, env, params }) => {
   const id = Number(params[0]);
-  const item = await env.DB.prepare("SELECT * FROM menu_items WHERE id = ?").bind(id).first<any>();
+  const item = await env.DB.prepare("SELECT * FROM cook_ideas WHERE id = ?").bind(id).first<any>();
   if (!item) throw new HttpError(404, "Dish not found");
   const body = await readJson(req);
-  const day = body.day !== undefined ? dateOrNull(body.day) ?? item.day : item.day;
   const dish = body.dish !== undefined ? str(body.dish, "dish", 120) : item.dish;
+  const ingredients = body.ingredients !== undefined ? ingredientsText(body.ingredients) : item.ingredients;
   const cook = body.cook_id !== undefined ? await assigneeOrNull(env, body.cook_id) : item.cook_id;
-  await env.DB.prepare("UPDATE menu_items SET day = ?, dish = ?, cook_id = ? WHERE id = ?").bind(day, dish, cook, id).run();
+  const done = body.done !== undefined ? (body.done ? 1 : 0) : item.done;
+  const cookedAt = done && !item.done ? now() : done ? item.cooked_at : null;
+  await env.DB.prepare("UPDATE cook_ideas SET dish = ?, ingredients = ?, cook_id = ?, done = ?, cooked_at = ? WHERE id = ?")
+    .bind(dish, ingredients, cook, done, cookedAt, id).run();
+  if (done && !item.done) await env.DB.prepare("DELETE FROM idea_votes WHERE idea_id = ?").bind(id).run(); // cooked: next time, vote again
   return json({ ok: true });
 });
 
-route("DELETE", "/api/menu/:id", async ({ env, params }) => {
-  await env.DB.prepare("DELETE FROM menu_items WHERE id = ?").bind(Number(params[0])).run();
+// "😋 Хочу": tap to vote for a dish, tap again to take the vote back.
+route("POST", "/api/ideas/:id/vote", async ({ env, me, params }) => {
+  const id = Number(params[0]);
+  const item = await env.DB.prepare("SELECT id FROM cook_ideas WHERE id = ?").bind(id).first();
+  if (!item) throw new HttpError(404, "Dish not found");
+  const had = await env.DB.prepare("DELETE FROM idea_votes WHERE idea_id = ? AND user_id = ? RETURNING user_id").bind(id, me.tg_id).first();
+  if (!had) await env.DB.prepare("INSERT INTO idea_votes (idea_id, user_id, created_at) VALUES (?, ?, ?)").bind(id, me.tg_id, now()).run();
+  const { results } = await env.DB.prepare("SELECT user_id FROM idea_votes WHERE idea_id = ?").bind(id).all<{ user_id: number }>();
+  return json({ voted: !had, votes: results.map((r) => r.user_id) });
+});
+
+route("DELETE", "/api/ideas/:id", async ({ env, params }) => {
+  await env.DB.prepare("DELETE FROM idea_votes WHERE idea_id = ?").bind(Number(params[0])).run();
+  await env.DB.prepare("DELETE FROM cook_ideas WHERE id = ?").bind(Number(params[0])).run();
   return json({ ok: true });
+});
+
+// Put the dish's ingredients on a shopping list (default: the first list, "Їжа").
+route("POST", "/api/ideas/:id/shop", async ({ req, env, me, params }) => {
+  const item = await env.DB.prepare("SELECT * FROM cook_ideas WHERE id = ?").bind(Number(params[0])).first<any>();
+  if (!item) throw new HttpError(404, "Dish not found");
+  const body = await readJson(req);
+  const listId = await listIdOrFirst(env, body.list_id);
+  const names = String(item.ingredients || "").split("\n").filter(Boolean);
+  if (names.length) await env.DB.batch(names.flatMap((n: string) => [
+    env.DB.prepare("INSERT INTO shopping_items (list_id, name, qty, added_by, created_at) VALUES (?, ?, '', ?, ?)").bind(listId, n, me.tg_id, now()),
+    rememberStmt(env, n)]));
+  return json({ added: names.length, list_id: listId });
 });
 
 // ---------- proposals ("Ти, я і кебаб?") ----------
@@ -748,13 +817,13 @@ route("GET", "/api/calendar", async ({ env, url }) => {
 // ---------- the eagle-owl's reminders (cron, every 5 minutes) ----------
 async function sendReminders(env: Env, appUrlStr: string) {
   const { results } = await env.DB.prepare(
-    `SELECT id, assignee_id FROM tasks WHERE reminded = 0 AND remind_at IS NOT NULL AND remind_at <= ? AND status != 'done' LIMIT 50`
-  ).bind(now()).all<{ id: number; assignee_id: number | null }>();
+    `SELECT id, title, due_date, assignee_id FROM tasks WHERE reminded = 0 AND remind_at IS NOT NULL AND remind_at <= ? AND status != 'done' LIMIT 50`
+  ).bind(now()).all<{ id: number; title: string; due_date: string | null; assignee_id: number | null }>();
   if (!results.length) return;
   const { results: users } = await env.DB.prepare("SELECT * FROM users").all<User>();
   for (const task of results) {
     const targets = task.assignee_id ? users.filter((u) => u.tg_id === task.assignee_id) : users;
-    for (const u of targets) await notify(env, appUrlStr, u, "reminder");
+    for (const u of targets) await notify(env, appUrlStr, u, "reminder", {}, { id: task.id, title: task.title, due_date: task.due_date });
   }
   await env.DB.batch(results.map((r) => env.DB.prepare("UPDATE tasks SET reminded = 1 WHERE id = ?").bind(r.id)));
 }

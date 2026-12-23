@@ -29,7 +29,7 @@ export function allowedIds(env: Env): number[] {
 }
 
 /** Returns the Telegram user if initData is genuine, fresh and the user is on the allow-list. */
-export async function verifyInitData(env: Env, initData: string): Promise<{ id: number; first_name: string }> {
+export async function verifyInitData(env: Env, initData: string): Promise<{ id: number; first_name: string; canWrite: boolean }> {
   if (!env.BOT_TOKEN) throw new HttpError(500, "Server not configured");
   // ALLOWED_USER_IDS must be numeric Telegram IDs (from @userinfobot), not @usernames.
   if (allowedIds(env).length === 0) throw new HttpError(500, "ALLOWED_USER_IDS must be numeric Telegram IDs");
@@ -52,7 +52,7 @@ export async function verifyInitData(env: Env, initData: string): Promise<{ id: 
   const now = Math.floor(Date.now() / 1000);
   if (!authDate || now - authDate > MAX_AGE_SECONDS) throw new HttpError(401, "Login expired, reopen the app");
 
-  let user: { id?: unknown; first_name?: unknown };
+  let user: { id?: unknown; first_name?: unknown; allows_write_to_pm?: unknown };
   try {
     user = JSON.parse(params.get("user") ?? "{}");
   } catch {
@@ -61,7 +61,8 @@ export async function verifyInitData(env: Env, initData: string): Promise<{ id: 
   const id = Number(user.id);
   if (!allowedIds(env).includes(id)) throw new HttpError(403, "This app is private");
   const first_name = typeof user.first_name === "string" && user.first_name ? user.first_name.slice(0, 64) : "Friend";
-  return { id, first_name };
+  // Telegram says whether this person allowed the bot to write to them (Start pressed or allowed in the app).
+  return { id, first_name, canWrite: user.allows_write_to_pm === true };
 }
 
 /** Uses the name chosen in settings, if any, everywhere the app or bot shows a person. */
@@ -79,6 +80,7 @@ export async function authenticate(req: Request, env: Env): Promise<User> {
     `INSERT INTO users (tg_id, first_name, created_at) VALUES (?, ?, ?)
      ON CONFLICT(tg_id) DO UPDATE SET first_name = excluded.first_name`
   ).bind(tg.id, tg.first_name, now).run();
+  if (tg.canWrite) await env.DB.prepare("UPDATE users SET can_notify = 1 WHERE tg_id = ? AND can_notify = 0").bind(tg.id).run();
   const user = await env.DB.prepare("SELECT * FROM users WHERE tg_id = ?").bind(tg.id).first<User>();
   if (!user) throw new HttpError(500, "User not found");
   return withShownName(user);
